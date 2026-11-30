@@ -86,11 +86,22 @@ local last = {}
 local started = {} -- when each worker last began working, in epoch seconds
 local root = path:match("^(.*)/local/rex/[^/]+$")
 
--- Epoch seconds the handoff was last written, or nil.
+-- Epoch seconds the handoff was last written in any worktree of the plans repository (a
+-- coordinator may publish through a separate worktree), or nil.
 local function written(worker)
   if not worker.handoff or not root then return nil end
-  local r = rex.exec({ "date", "-r", root .. "/" .. worker.handoff, "+%s" })
-  return r and r.ok and tonumber(r.stdout) or nil
+  local roots = { root }
+  local list = rex.exec({ "git", "-C", root, "worktree", "list", "--porcelain" })
+  for dir in ((list and list.ok and list.stdout) or ""):gmatch("worktree ([^\n]+)") do
+    if dir ~= root then roots[#roots + 1] = dir end
+  end
+  local latest
+  for _, dir in ipairs(roots) do
+    local r = rex.exec({ "date", "-r", dir .. "/" .. worker.handoff, "+%s" })
+    local at = r and r.ok and tonumber(r.stdout)
+    if at and (not latest or at > latest) then latest = at end
+  end
+  return latest
 end
 
 rex.on("terminal.program_status_changed", function(ctx, ev)
