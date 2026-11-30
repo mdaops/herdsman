@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Effect, Exit, Scope } from "effect";
-import { content, listen } from "./bridge.ts";
-import { receiverContext, receiverSocket, type Receiver } from "./receiver.ts";
+import { content } from "./bridge.ts";
+import { receiverContext, serve, type Receiver } from "./receiver.ts";
 
 export default function (
   pi: ExtensionAPI,
-  options: { socket?: string; sessionFile?: string } = {},
+  options: { rexSocket?: string; sessionFile?: string } = {},
 ) {
   let scope: Scope.Closeable | undefined;
   let receiver: Receiver | undefined;
@@ -27,23 +27,22 @@ export default function (
     scope = Scope.makeUnsafe();
     try {
       receiver = await Effect.runPromise(
-        Effect.gen(function* () {
-          const socket = yield* receiverSocket(options.socket);
-          const instance = yield* listen(socket, (wake) =>
+        serve(
+          "pi",
+          ({ wake, requester }) =>
             Effect.sync(() => {
               pi.sendMessage(
                 {
                   customType: "herdsman-wake",
-                  content: content(wake),
+                  content: content(wake, requester),
                   display: true,
-                  details: wake,
+                  details: { ...wake, via: requester },
                 },
                 { triggerTurn: true, deliverAs: "followUp" },
               );
             }),
-          );
-          return { socket, instance };
-        }).pipe(Scope.provide(scope)),
+          options.rexSocket,
+        ).pipe(Scope.provide(scope)),
       );
     } catch (error) {
       await stop();

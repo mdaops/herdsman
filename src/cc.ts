@@ -1,8 +1,8 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Effect, Exit, Scope } from "effect";
-import { content, instructions, listen } from "./bridge.ts";
-import { receiverContext, receiverSocket } from "./receiver.ts";
+import { content, instructions } from "./bridge.ts";
+import { receiverContext, serve } from "./receiver.ts";
 
 const scope = Scope.makeUnsafe();
 let mcp: Server | undefined;
@@ -14,23 +14,21 @@ const stop = () => {
 
 try {
   const receiver = await Effect.runPromise(
-    Effect.gen(function* () {
-      const socket = yield* receiverSocket();
-      const instance = yield* listen(socket, (wake) => {
-        if (!mcp || !ready) {
-          return Effect.fail(new Error("MCP channel is not initialized"));
-        }
-        const server = mcp;
-        return Effect.tryPromise(() =>
-          server.notification({
-            method: "notifications/claude/channel",
-            params: { content: content(wake), meta: { sender: wake.sender } },
-          }),
-        );
-      });
-      return { socket, instance };
+    serve("claude-code", ({ wake, requester }) => {
+      if (!mcp || !ready) {
+        return Effect.fail(new Error("MCP channel is not initialized"));
+      }
+      const server = mcp;
+      return Effect.tryPromise(() =>
+        server.notification({
+          method: "notifications/claude/channel",
+          params: { content: content(wake, requester), meta: { sender: wake.sender } },
+        }),
+      );
     }).pipe(Scope.provide(scope)),
   );
+  // Rex ending the connection ends the binding; this session cannot receive wakes after it.
+  void receiver.closed.then(() => console.error("Herdsman receiver disconnected from Rex"));
   mcp = new Server(
     { name: "herdsman", version: "0.0.1" },
     {

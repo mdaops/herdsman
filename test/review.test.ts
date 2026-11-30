@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Effect, Exit, Scope } from "effect";
-import { bind, wake, review, type ReviewHooks, type ReviewMode } from "./fixtures.ts";
-import { listen, type Wake } from "../src/bridge.ts";
+import { review, type ReviewHooks, type ReviewMode } from "./fixtures.ts";
+import type { Wake } from "../src/bridge.ts";
+import { serve } from "../src/receiver.ts";
+import { ReviewOwnerLive } from "../src/review.ts";
+import * as route from "../src/route.ts";
+import { fakeRex } from "./fake-rex.ts";
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "herdsman-review-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "herdsman-review-")));
   await mkdir(join(root, "plans"));
   await writeFile(join(root, "plans", "example.md"), "# Plan\n\nDiscuss this change.\n");
   await writeFile(
@@ -76,26 +80,23 @@ test("plan iteration, explicit acceptance and code review have distinct launch c
   }
 });
 
-test("review completion wakes only its owning named coordinator", async () => {
+test("review completion wakes only its owning named coordinator, through Rex", async () => {
   const root = await fixture();
+  const rex = await fakeRex();
   const scope = Scope.makeUnsafe();
   const received: Record<string, Wake[]> = { production: [], incident: [] };
-  const state = join(root, "state");
   try {
     await mkdir(join(root, "coordinators"));
     for (const id of Object.keys(received)) {
       await writeFile(join(root, "coordinators", `${id}.md`), `# ${id} coordinator\n`);
-      const socket = join(root, `${id}.sock`);
-      await Effect.runPromise(
-        listen(socket, (event) =>
+      const receiver = await Effect.runPromise(
+        serve("pi", ({ wake }) =>
           Effect.sync(() => {
-            received[id].push(event);
+            received[id].push(wake);
           }),
         ).pipe(Scope.provide(scope)),
       );
-      await Effect.runPromise(
-        bind(state, { repository: "test/plans", coordinator: id, plansRoot: root, socket }),
-      );
+      await Effect.runPromise(route.bind(receiver.clientId, "test/plans", "coordinator", id, root));
     }
     const result = await Effect.runPromise(
       review(
@@ -110,19 +111,18 @@ test("review completion wakes only its owning named coordinator", async () => {
           launch: async () =>
             JSON.stringify({ decision: "annotated", feedback: "Clarify the incident scope." }),
           notify: async () => {},
-          wake: (source, revision) =>
-            Effect.runPromise(
-              wake(state, "test/plans", "incident", { sender: "plannotator", source, revision }),
-            ),
+          wake: async () => assert.fail("the live owner routes this wake"),
         },
+        ReviewOwnerLive,
       ),
     );
     assert.equal(received.production.length, 0);
     assert.equal(received.incident.length, 1);
-    assert.equal(received.incident[0].source, result.decisionFile);
+    assert.equal(received.incident[0].source, await realpath(result.decisionFile));
     assert.equal(JSON.parse(await readFile(result.decisionFile, "utf8")).decision, "annotated");
   } finally {
     await Effect.runPromise(Scope.close(scope, Exit.void));
+    await rex.close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 # Herdsman
 
 Personal coordination software for working with multiple coding agents across
-[Pi][pi], [Claude Code][cc], Herdr and Plannotator.
+[Pi][pi], [Claude Code][cc], [Rex][rex] and Plannotator.
 
 **This is highly personal software, built around how I like to work.** I want to
 keep talking to a coordinator while its workers make progress, share context
@@ -44,16 +44,16 @@ remain unavailable on the next machine. Git is not a distributed ownership lock.
 
 ## What it does
 
-- Routes wake events by **plans-repository ID + coordinator ID**.
-- Pins named delivery to a particular receiver lifetime, rejecting stale bindings.
+- Routes wake events by **plans-repository ID + coordinator ID**, through Rex.
+- Binds a name to one live receiver session; the binding ends with that session.
 - Injects attributed events through native Pi/CC APIs without touching the editor.
-- Lists local bindings and displays the actual durable coordinator profile.
+- Lists live bindings and displays the actual durable coordinator profile.
+- Watches worker stops through Rex program status and wakes their coordinator.
 - Opens coordinator-owned Plannotator plan feedback, approval and code reviews.
 - Saves review evidence before waking the owning coordinator.
-- Uses Herdr notifications to bring a human to the relevant review link.
 
-The workflow around it uses one Herdr space per coordinator, with labelled worker
-tabs. The canonical [Herdsman operating skill](skills/herdsman/SKILL.md) ships here.
+The workflow around it uses one Rex session per coordinator, with a window per
+worker. The canonical [Herdsman operating skill](skills/herdsman/SKILL.md) ships here.
 My broader coordinator/plan skills live separately in `mdaops/dotfiles` and reference
 that skill; durable workflow documents live in the plans repository. Installation is
 explicit: the runtime does not install skills or automatically move panes.
@@ -66,10 +66,10 @@ Worker saves or publishes a handoff
     └── named wake(repository, coordinator, source, revision)
           │
           ▼
-      local binding directory
-          │  socket + expected receiver instance
+      Rex server: the one client labelled hm:<hash>:<coordinator>
+          │  client.perform herdsman.wake, attributed by Rex
           ▼
-      HTTP over a private Unix-domain socket
+      receiver in the coordinator's own session
           ├── Pi extension → custom follow-up message
           └── CC MCP channel → attributed channel event
                                     │
@@ -78,8 +78,9 @@ Worker saves or publishes a handoff
                           and reconciles durable state
 ```
 
-There is no broker, durable event queue, polling coordinator or background sync
-service. A wake is a hint to inspect a source, not the source of truth or a grant
+Rex is the only broker: each receiver is a Rex client, a binding is that client's
+label, and Rex tells the receiver which client and process sent each wake. There is
+no durable event queue, polling coordinator or background sync service. A wake is a hint to inspect a source, not the source of truth or a grant
 of authority. Assignments must authorize autonomous reconciliation independently.
 
 Pi queues a follow-up after the current turn. CC can absorb a channel event between
@@ -88,36 +89,38 @@ is not part of the shared contract.
 
 ### Three separate kinds of state
 
-| State                | Location                                           | Purpose                                               |
-| -------------------- | -------------------------------------------------- | ----------------------------------------------------- |
-| Durable work         | Plans repository and referenced artifacts          | Profiles, context, decisions, checkpoints             |
-| Local routing        | `HERDSMAN_STATE_DIR`                               | Receiver instance, socket, checkout and optional pane |
-| Local review session | Plans checkout's ignored `local/herdsman-reviews/` | Live URL and launcher state                           |
+| State                | Location                                           | Purpose                                   |
+| -------------------- | -------------------------------------------------- | ----------------------------------------- |
+| Durable work         | Plans repository and referenced artifacts          | Profiles, context, decisions, checkpoints |
+| Live routing         | Each receiver's Rex connection                     | Label, plans root and profile             |
+| Worker observation   | Plans checkout's ignored `local/rex/<id>.json`     | Worker blocks and assignment sources      |
+| Local review session | Plans checkout's ignored `local/herdsman-reviews/` | Live URL and launcher state               |
 
-The default routing directory is `~/.local/state/herdsman`. The CLI reads profiles
-from `coordinators/<id>.md`; it does not copy context into the registry or interpret
-the profile as an executable permissions policy. The runtime list is not a complete
-inventory of durable coordinators: profiles can exist with no local binding.
+Nothing about routing is written to disk. Binding reads `coordinators/<id>.md` and
+keeps its path in the receiver; it does not copy context or interpret the profile as
+an executable permissions policy. `list` asks each live receiver, so it is not an
+inventory of durable coordinators: profiles can exist with no live binding.
 
 ## Requirements
 
 - Node.js 24 and npm.
+- [Rex][rex] running on this machine. Herdsman speaks its control API revision 24
+  (checked with Rex 0.1.0-preview.25) over the personal server's Unix socket, or
+  `REX_SERVER` when it names a `unix://` socket.
 - Pi or Claude Code for the receiving session.
-- Plannotator for review commands; Herdr for optional human notifications/grouping.
-- A Unix filesystem supporting sockets and private directories.
+- Plannotator for review commands.
 
-Effect **4.0.5** provides validation, typed effects and scoped listener cleanup.
-The CC adapter uses the MCP SDK over stdio.
+Effect **4.0.5** provides validation, typed effects and scoped connection cleanup.
+`ws` carries the Rex WebSocket, because Node's built-in client cannot dial a Unix
+socket. The CC adapter uses the MCP SDK over stdio.
 
-| Environment     | Status                                           |
-| --------------- | ------------------------------------------------ |
-| Arch Linux      | Automated and live harness tests passed          |
-| macOS           | Intended target; not yet tested                  |
-| Windows via WSL | Intended target; not yet tested                  |
-| Native Windows  | Not supported by this Unix-socket implementation |
+| Environment    | Status                                              |
+| -------------- | --------------------------------------------------- |
+| macOS          | Automated tests and live routing against Rex passed |
+| Linux          | Intended target; not yet tested with Rex            |
+| Native Windows | Not supported                                       |
 
-Under WSL, keep sockets and runtime state on its Linux filesystem, not a Windows
-mount. Tool installations, credentials and paths are configured on each machine.
+Tool installations, credentials and paths are configured on each machine.
 
 ## Teach the agent to use Herdsman
 
@@ -146,8 +149,8 @@ done
 
 - **Pi:** discovers `~/.agents/skills/herdsman/SKILL.md`. Reload resources with
   `/reload` or start a new session; invoke explicitly with `/skill:herdsman`.
-  Reload also replaces any active Herdsman receiver instance: inspect and explicitly
-  retire/rebind its old registration as described below.
+  Reload also replaces the session's Herdsman receiver, which drops its binding: bind
+  the new receiver as described below.
 - **Claude Code:** discovers `~/.claude/skills/herdsman/SKILL.md`, including symlinked
   directories. In a new session, verify `/herdsman` appears and invoke it explicitly
   if needed. See the [Claude Code skills documentation][cc-skills].
@@ -180,10 +183,9 @@ export HERDSMAN_DIR="$(pwd -P)"
 ```
 
 Installing support is separate from assigning a coordinator role. Each loaded
-receiver allocates its own private temporary directory and socket by default.
-Normal shutdown/session replacement closes the listener and removes that owned
-directory. A crash may leave its directory behind; later sessions choose new paths
-rather than taking it over. No coordinator bindings are created automatically.
+receiver connects to Rex as its own unlabelled client. Shutdown, session replacement
+or a crash closes that connection, and its binding goes with it. No coordinator
+bindings are created automatically.
 
 ### Pi
 
@@ -200,13 +202,13 @@ Remove the old one-session spike loader when migrating, so it does not compete w
 the package. Package installation is explicit trust in executable extension code.
 
 Before each agent run, the extension supplies a structured `herdsman_receiver`
-context section containing **this session's** socket, instance, checkout and skill
+context section containing **this session's** Rex client ID, checkout and skill
 path. It preserves other prompt sections and never touches the input editor or
 starts a model turn merely to announce readiness. A startup failure is reported,
 not advertised as a usable receiver.
 
 The coordinator reads its durable role/assignment, inspects existing registrations
-and binds its assigned namespace/ID to that endpoint within its runtime authority.
+and binds its assigned namespace/ID to that receiver within its runtime authority.
 Installed-but-unbound is a setup step, not missing software. If a reload or permission
 is still needed, report that blocker rather than quietly dispatching without wakes.
 
@@ -216,7 +218,7 @@ For an isolated invocation without a persistent installation:
 pi --extension "$HERDSMAN_DIR"
 ```
 
-The listener starts on session start and closes on shutdown/replacement. Delivery
+The Rex connection opens on session start and closes on shutdown/replacement. Delivery
 still uses `pi.sendMessage()` with an attributed custom follow-up. The optional
 programmatic `sessionFile` guard remains available for isolated tests, but is not
 part of ordinary installation.
@@ -241,11 +243,11 @@ Start sessions that need to **receive** notifications with:
 claude --dangerously-load-development-channels server:herdsman
 ```
 
-Each adapter process allocates a different endpoint. Its MCP initialization
-instructions identify that endpoint and the local checkout to Claude. The adapter
-does not accept delivery before MCP initialization. CC must also have registered
-the channel: confirm its startup notice and a processed test event. A listening
-socket or successful MCP initialization alone does not prove channel opt-in.
+Each adapter process is a separate Rex client. Its MCP initialization instructions
+identify that client and the local checkout to Claude. The adapter does not accept
+delivery before MCP initialization. CC must also have registered the channel:
+confirm its startup notice and a processed test event. A connected receiver or
+successful MCP initialization alone does not prove channel opt-in.
 
 Custom Channels require explicit consent and supported Anthropic authentication/
 account policy. The development flag enables the research-preview channel, not
@@ -278,10 +280,11 @@ only the development-channel warning for their trusted local Herdsman receiver.
 This is not a built-in Claude approval setting. Installing Herdsman or this skill
 creates no such authorization; no generic auto-accept loop is installed.
 
-The [skill](skills/herdsman/SKILL.md) specifies the checks: verify the recorded grant
-for this machine, intended worker/process/launch, effective MCP command and trusted
-checkout, and the exact blocked warning listing only `server:herdsman`. Confirm the
-selected development option once, then inspect the result and record setup evidence.
+The grant is a Claude Code permission rule you add yourself, allowing exactly the
+coordinator-start skill's `rex-worker consent`. That command checks the worker is the
+coordinator's own, launched with only `server:herdsman`, that the MCP server is this
+checkout, and that the screen is exactly that warning with the development option selected.
+It confirms once, records evidence and binds the worker.
 
 Any different dialog, additional channel, unknown configuration override, changed
 provenance, unexpected foreground process or uncertain outcome stops for the human.
@@ -290,18 +293,15 @@ are outside this delegation. The grant also does not authorize a launch/restart
 that was not otherwise permitted. Keep machine-specific grants in ignored local
 state and honor revocation. Do not turn setup consent into authority for worker actions.
 
-### Explicit sockets and migration
+### Rex server and restarts
 
-`HERDSMAN_SOCKET` (or the Pi adapter's programmatic socket option) still overrides
-automatic allocation for isolated setups. Its parent must already be an owned
-private directory with no group/other access. Never export one fixed socket for
-all sessions. Collisions fail closed; the listener never removes another endpoint.
-Explicit socket parent directories remain caller-owned.
+`REX_SERVER` (or the Pi adapter's programmatic `rexSocket` option) selects another
+`unix://` Rex socket, for isolated tests. A receiver that cannot reach Rex reports the
+failure instead of advertising itself.
 
-Reload/restart changes the instance, and automatic sockets also change path.
-Old named records remain stale/offline until explicitly retired after checking
-ownership. The coordinator then binds its current advertised endpoint; the runtime
-does not silently reclaim registrations or grant takeover authority.
+Reload/restart creates a new, unbound receiver. Sends to the old name are offline,
+never redirected, until the coordinator binds its current receiver; the runtime does
+not reclaim bindings or grant takeover authority.
 
 ## Bind and notify a coordinator
 
@@ -322,46 +322,47 @@ Recovery checkpoint: published handoffs and their reviewed revisions.
 Then, from the Herdsman checkout:
 
 ```sh
-npm run coordinator -- bind example/plans orion-production \
-  /absolute/path/to/plans "$SOCKET"
+npm run coordinator -- bind "$REX_CLIENT" example/plans orion-production \
+  /absolute/path/to/plans
 npm run coordinator -- list example/plans
 npm run coordinator -- show example/plans orion-production
 npm run coordinator -- wake example/plans orion-production \
   database-worker handoffs/database--prepare.md revision-1
 ```
 
-Set SOCKET from this session's receiver context/instructions, not another pane or
-a guessed temporary path. `example/plans` is a logical namespace; the CLI does not
-fetch that repository.
-An optional final `bind` argument records a verified Herdr pane ID. It is a local
-navigation hint, not ownership proof. Discover it rather than using a focused pane
-or an inherited ID from before a pane move.
+Set REX_CLIENT from this session's receiver context/instructions, not another pane
+or `rex client ls`. `example/plans` is a logical namespace; the CLI does not fetch
+that repository. Any Rex client can send the same wake without npm:
+`rex -C "$(npm run --silent coordinator -- label example/plans orion-production)" do
+herdsman.wake sender=… source=… revision=…`. Never pass an empty label: `rex -C ""`
+selects the app rather than failing.
 
 The sender supplies a repository-relative source path. It must resolve to a regular
 file inside the receiver's plans checkout; absolute paths, escapes and symlinks
 escaping that root are rejected. Across checkouts, publish and synchronize the
 source first. The wire event uses its resolved local path.
 
-Registration probes the receiver and atomically creates a complete binding. It
-refuses to replace an existing record, even a stale one. After verifying the old
-binding should be retired:
+Binding sets the receiver's Rex label, `hm:<hash>:<id>`, where the hash covers the
+repository, role and ID so names never collide across repositories, within Rex's
+64-byte label limit. Rex itself allows duplicate labels, so the receiver refuses a
+label another client holds, and backs off if one appears while binding. A sender
+that finds several holders delivers nothing. To retire a binding explicitly:
 
 ```sh
-npm run coordinator -- unbind example/plans orion-production '<expected-instance>'
+npm run coordinator -- unbind example/plans orion-production '<expected-rex-client>'
 ```
 
-Unbind removes a routing hint; it neither stops the agent nor transfers ownership.
-Reloading/restarting a receiver creates a new instance and requires a fresh binding.
-`list` distinguishes live, stale, offline and unreachable records.
+Unbind removes a routing name; it neither stops the agent nor transfers ownership.
+`list` shows each live binding, or a receiver that did not answer.
 
 ### Two-way worker delivery
 
 A worker is not a durable coordinator just because it receives updates. During
-initial setup, the coordinator assigns a local runtime-record path; the worker saves
-its current socket/instance from its own harness context, verifies identity, and
-records its session/assignment association there. Keep that record in ignored
-`local/` state, not in a durable profile. Confirm a bounded test event is actually
-processed before claiming bidirectional readiness.
+initial setup the worker binds its own receiver under its worker ID, which needs no
+profile: `npm run coordinator -- bind-worker "$REX_CLIENT" example/plans
+database-worker /absolute/path/to/plans`. Confirm with `list` that the binding is the
+intended worker's, and that a bounded test event is actually processed, before
+claiming bidirectional readiness.
 
 For an existing CC conversation launched without a channel, an authorized restart
 must use its exact `--resume` ID, cwd and model plus the channel flag. Preserve unsent
@@ -369,47 +370,40 @@ drafts and work. Stop at consent prompts unless the exact development warning is
 covered by the verified narrow delegation above. Do not replace its conversation
 or substitute terminal notifications.
 
-The coordinator publishes the revised assignment first, verifies the intended
-worker's endpoint record, then sends a pinned wake:
+The coordinator publishes the revised assignment first, then wakes the worker:
 
 ```sh
-npm run coordinator -- wake-receiver \
-  "$PLANS_DIR" "$WORKER_SOCKET" "$WORKER_INSTANCE" \
+npm run coordinator -- wake-worker example/plans database-worker \
   coordinator-a plans/open/example.md revision-2
 ```
 
-All six arguments are required. Plans root and socket are absolute; source is an
-existing regular file relative to that root. Absolute source paths, traversal and
-escaping symlinks are rejected. The instance pin cannot be omitted. This command
-creates no profile or binding and does not infer ownership. A stale pin is rejected,
-not updated. Workers still use named `wake` to report back to their coordinator.
-
-This explicit worker route shares the same source validation and pinned transport
-as named delivery. It is **not** an automatic fallback for a failed named send.
-No durable worker directory, scheduler or broker is added.
+Source validation is the same as for named wakes. A restarted worker is unbound, so
+the send is offline rather than delivered to its replacement. Workers still use
+named `wake` to report back to their coordinator. This explicit worker route is
+**not** an automatic fallback for a failed named send.
 
 ### Worker stop observer
 
 Workers are told to save a handoff and wake their coordinator whenever they stop,
-including when blocked or waiting. They can still forget. When a worker runs in a
-Herdr pane, the coordinator can start one long-lived observer per worker:
+including when blocked or waiting. They can still forget. [rex/observer.lua](rex/observer.lua)
+runs once per coordinator session under `rex do` and follows every worker in it:
 
 ```sh
-npm run coordinator -- observe example/plans orion-production \
-  database-worker plans/open/example.md
+REX_WORKERS="$PLANS_DIR/local/rex/orion-production.json" \
+  rex do -s "$SESSION" "$HERDSMAN_DIR/rex/observer.lua"
 ```
 
-It resolves the worker through Herdr's `agent.get` and subscribes to that pane's
-`pane.agent_status_changed` events. Leaving `working` for `idle` or `done`, or
-becoming `blocked`, sends one named wake as `herdr-observer:<worker>`, with a
-`<status>@<time>` revision. The source should already exist, so pass the assignment
-plan rather than a handoff the worker has not written yet. Outcomes are logged and
-not retried. The observer exits when the pane closes, exits or moves, or when Herdr
-disconnects. It holds no state, so restart it after rediscovering the pane.
+REX_WORKERS lists the coordinator's label and, per worker block, its ID and
+assignment source; the dotfiles `rex-worker` helper writes it and starts the
+observer. Agents report their own state with Rex's program status protocol (OSC
+7501). Leaving `working` for `idle` or `done`, becoming `blocked`, reporting `error`
+or exiting sends one named wake through Rex as `rex-observer:<worker>`, with a
+`<status>@<time>` revision. Pass the assignment plan as the source rather than a
+handoff the worker has not written yet. Outcomes are logged and not retried. The
+observer stops with the session; a worker that reports no status is invisible to it.
 
 It reports a stop; it decides nothing. The coordinator inspects the worker and its
 handoff, then reconciles, notifies the human, or acts within an explicit delegation.
-`HERDR_SOCKET_PATH` overrides the default `~/.config/herdr/herdr.sock`.
 
 ### Delivery contract
 
@@ -417,21 +411,29 @@ handoff, then reconciles, notifies the human, or acts within an explicit delegat
 {
   "sender": "database-worker",
   "source": "/local/plans/handoffs/database--prepare.md",
-  "revision": "abc123"
+  "revision": "abc123",
+  "via": { "client": "client:…", "kind": "cli", "pid": 4242 }
 }
 ```
 
-| Endpoint            | Meaning                                                      |
-| ------------------- | ------------------------------------------------------------ |
-| `GET /identity`     | Fresh receiver instance UUID and protocol version            |
-| `POST /wake/pinned` | Named delivery with `x-herdsman-instance`                    |
-| `POST /wake`        | Legacy direct spike path, without mandatory instance pinning |
+`via` comes from Rex, not the sender. Receivers answer these `client.perform` actions:
 
-A mismatched pin returns 409 before delivery. The separate pinned route makes older
-receivers fail closed rather than silently ignoring an unfamiliar header. Normal
-coordination should use the named CLI, not the direct `npm run wake` spike helper.
+| Action              | Meaning                                                   |
+| ------------------- | --------------------------------------------------------- |
+| `herdsman.bind`     | Take a coordinator or worker name, if no other client has |
+| `herdsman.unbind`   | Drop this receiver's name                                 |
+| `herdsman.describe` | Report this receiver's binding                            |
+| `herdsman.wake`     | Validate the source and deliver to the agent              |
 
-**HTTP 202 means the adapter accepted the send operation, not that the model read,
+| Outcome   | Meaning                                                      |
+| --------- | ------------------------------------------------------------ |
+| Accepted  | The adapter accepted delivery                                |
+| Offline   | No receiver holds the name, or it disconnected; nothing sent |
+| Ambiguous | Several clients hold the name; nothing sent                  |
+| Rejected  | The receiver refused, such as an unsafe source; nothing sent |
+| Uncertain | Timed out, failed in the adapter or lost the connection      |
+
+**Accepted means the adapter accepted the send operation, not that the model read,
 acted on, or reconciled the source.** Pi returns before turn completion; CC confirms
 a transport write, not model processing. There are no automatic retries or
 exactly-once guarantees. Reconcile before retrying an uncertain send, and make
@@ -467,7 +469,8 @@ npm run review -- code example/plans orion-production /absolute/path/to/change.p
 ```
 
 The wrapper freezes the source, opens the appropriate Plannotator surface, prints
-the live URL and sends a coordinator-labelled Herdr notification when available.
+the live URL and, in a Rex terminal, reports itself waiting on a question so Rex's
+session picker and tab mark it until the review ends.
 Keep the launcher running in a terminal or persistent background process until the
 human finishes. It is not a fire-and-forget browser opener.
 
@@ -501,16 +504,15 @@ machine's URL.
 
 ## Trust and current limits
 
-- Same-machine, same-OS-user trust. Private directories exclude other ordinary
-  users; any process with this user's access can send. Sender labels are not
-  authenticated agent identities.
-- A receiver instance pin is a routing guard, not a distributed ownership lock or
-  an authorization token. The agent must enforce its existing assignment scope.
+- Same-machine, same-OS-user trust. Rex's socket admits this user's processes;
+  any of them can send. `sender` is a claim; `via` identifies the sending client
+  and process, but not which agent or assignment it serves.
+- A binding is a routing name, not a distributed ownership lock or an authorization
+  token. The agent must enforce its existing assignment scope.
 - No remote transport, automatic launcher, durable event queue, background sync,
   automatic takeover or deduplication service.
 - A wake may lead to a real permission dialog. It never approves that dialog.
-- The local registry may require manual recovery if conflicting bind/unbind
-  operations displace a record. It reports that condition instead of discarding it.
+- Rex must be running for any wake. A Rex restart ends every binding.
 - Review launchers must stay alive to capture results. Crashed/interrupted reviews
   are not automatically resumed or completed.
 - Source access and review feedback still cross trust boundaries. This is personal
@@ -529,54 +531,48 @@ braces, duplicate imports and explicit-any rejection. Formatting uses 100-column
 lines. `npm run check`, `npm run lint`, `npm run format:check` and `npm test` can also
 run separately.
 
-The current suite has **28 tests** covering transport, adapter contracts, named
-routing, stale/legacy receivers, source-path containment, shared-context discovery,
-fresh-checkout binding and review decision/routing behavior. Additional checks cover
-branded IDs, schema variants and injected transport without uncertain-send retries.
-Worker-route tests cover profile-free delivery, mandatory pinning, stale receivers,
-source containment and absence of registry mutations.
-Receiver-bootstrap tests cover isolated fresh Pi/CC endpoints, context publication,
-startup failure, session replacement and cleanup. Two isolated real Pi RPC processes
-also loaded the package and exposed distinct identity endpoints on Linux without
-model calls. CC endpoint publication/delivery is verified with real MCP clients;
-interactive channel consent remains a separate harness requirement.
+The current suite has **19 tests**. They run against `test/fake-rex.ts`, a small
+stand-in for the slice of the Rex control protocol Herdsman uses, and cover named
+routing and repository isolation, one holder per name, offline/ambiguous/uncertain
+outcomes, source-path containment, pinned unbind, profile-free worker bindings,
+listing, Pi and CC adapters (CC through a real MCP client), label limits and review
+decision/routing behavior. The same routing, refusals and observer wakes were also
+run live against Rex 0.1.0-preview.25 on macOS. Interactive channel consent remains
+a separate harness requirement.
 The bundled skill is checked by Pi's pinned parser both directly and through a symlink;
 this does not claim a live model loaded it or verify CC's interactive discovery.
 Review tests simulate
 human decisions; they do not constitute human approval.
 
-Live Linux tests verified Pi and CC delivery while idle and busy, unfinished draft
-preservation, a worker waking the actual coordinator, named return delivery, and a
-Plannotator feedback result waking its owner. These live observations predate the
-service refactor; the refactored behavior is covered by the current automated suite.
-Detailed spike transcripts/evidence remain local and are not distributed in this repository.
+Earlier live Linux tests of the socket transport verified Pi and CC delivery while
+idle and busy and unfinished draft preservation. Those adapter behaviors are
+unchanged; their transport is now Rex.
 
 ### Effect service composition
 
 ```text
 Review
-  ├── Registry (one configured local state directory)
-  │     └── WakeTransport (receiver identity and pinned HTTP sends)
-  └── ReviewPlatform (Plannotator process and optional Herdr notification)
+  ├── ReviewOwner (owner's plans root and completion wake, through Rex)
+  └── ReviewPlatform (Plannotator process and Rex program status)
 ```
 
 These are Effect v4 `Context.Service` definitions composed through Layers at the CLI
-boundary. Registry operations capture their configured directory and injected
-transport. Review orchestration resolves the owner through that registry, performs
-explicit effectful artifact steps, then sends its result through the same registry.
-Tests can replace transport or process/UI services without changing orchestration.
+boundary. Review orchestration resolves the owner by asking its receiver, performs
+explicit effectful artifact steps, then wakes it through the same route. Tests can
+replace the owner or process/UI services without changing orchestration.
 
 Named `Effect.fn` operations expose meaningful execution boundaries. `domain.ts`
-defines validated, branded coordinator IDs and schema-derived review modes; registry
-status and entry variants use tagged schemas. A brand is acquired through validation,
+defines validated, branded coordinator IDs and schema-derived review modes. A brand is acquired through validation,
 not by asserting that an arbitrary string is a coordinator ID.
 
-Source layout: `bridge.ts` owns the listener, `pi.ts`/`cc.ts` adapt the harnesses,
-`receiver.ts` owns automatic socket allocation and endpoint context, `client.ts`
-implements wake transport, `registry.ts` owns bindings, `coordinator.ts`
-dispatches CLI commands, and `review.ts` owns review orchestration and its platform adapter.
+Source layout: `rex.ts` speaks the Rex control protocol, `binding.ts` owns names,
+labels and source containment, `receiver.ts` answers bind/wake requests inside a
+session, `route.ts` sends them and translates outcomes, `bridge.ts` defines the wake,
+`pi.ts`/`cc.ts` adapt the harnesses, `coordinator.ts` dispatches CLI commands,
+`review.ts` owns review orchestration, and `rex/observer.lua` watches worker stops.
 
 [pi]: https://github.com/earendil-works/pi
+[rex]: https://www.superlogical.com/rex/docs
 [cc]: https://code.claude.com/docs/en/channels-reference
 [cc-skills]: https://code.claude.com/docs/en/skills
 [channels]: https://code.claude.com/docs/en/channels#restrict-which-channel-plugins-can-run

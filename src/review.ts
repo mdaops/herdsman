@@ -1,20 +1,19 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { Context, Data, Effect, Layer, Schema } from "effect";
-import { Registry, RegistryLive, stateDir } from "./registry.ts";
+import type { Wake } from "./bridge.ts";
 import { ReviewMode } from "./domain.ts";
+import * as route from "./route.ts";
 const Decision = Schema.Struct({
   decision: Schema.Literals(["approved", "annotated", "dismissed"]),
   feedback: Schema.optional(Schema.String),
   message: Schema.optional(Schema.String),
 });
 const digest = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
-const exec = promisify(execFile);
 
 // Choose a loopback port for this review so N concurrent reviews have unambiguous links.
 // Plannotator still owns the actual server; failure to bind is a launch failure, not approval.
@@ -127,13 +126,43 @@ export const ReviewPlatformLive = Layer.succeed(ReviewPlatform, {
   launch: Effect.fn("ReviewPlatform.launch")((args, cwd, ready) =>
     io("launch", () => launch(args, cwd, ready)),
   ),
+  // Rex shows a program waiting on a question in its session picker and tab. The
+  // record clears when this launcher exits.
   notify: Effect.fn("ReviewPlatform.notify")(function* (title, body) {
-    if (process.env.HERDR_ENV === "1") {
-      yield* io("notify", () =>
-        exec("herdr", ["notification", "show", title, "--body", body, "--sound", "request"]),
+    if (process.stdout.isTTY) {
+      // Strip control characters so the status line cannot end early.
+      // oxlint-disable-next-line no-control-regex
+      const msg = Buffer.from(`${title} ${body}`.replace(/[\0-\x1f\x7f]/g, " ")).toString("base64");
+      yield* Effect.sync(() =>
+        process.stdout.write(`\x1b]7501;state=blocked:kind=question:app=herdsman:msg=${msg}\x1b\\`),
       );
     }
   }),
+});
+
+// The owning coordinator: its plans checkout, and the route for the completion wake.
+export class ReviewOwner extends Context.Service<
+  ReviewOwner,
+  {
+    load: (
+      repository: string,
+      coordinator: string,
+    ) => Effect.Effect<{ coordinator: string; plansRoot: string }, ReviewError>;
+    wake: (repository: string, coordinator: string, wake: Wake) => Effect.Effect<unknown, unknown>;
+  }
+>()("herdsman/ReviewOwner") {}
+
+export const ReviewOwnerLive = Layer.succeed(ReviewOwner, {
+  load: (repository, coordinator) =>
+    route.describe(repository, "coordinator", coordinator).pipe(
+      Effect.flatMap((d) =>
+        d.binding
+          ? Effect.succeed({ coordinator: d.binding.id, plansRoot: d.binding.plansRoot })
+          : Effect.fail(`${coordinator} answered but is not bound`),
+      ),
+      Effect.mapError((cause) => new ReviewError({ operation: "find owner", cause })),
+    ),
+  wake: (repository, coordinator, wake) => route.wake(repository, "coordinator", coordinator, wake),
 });
 
 export type ReviewInput = {
@@ -144,11 +173,11 @@ export type ReviewInput = {
 };
 
 const makeReview = Effect.gen(function* () {
-  const registry = yield* Registry;
+  const owners = yield* ReviewOwner;
   const platform = yield* ReviewPlatform;
 
   const run = Effect.fn("Review.run")(function* (input: ReviewInput) {
-    const owner = yield* registry.load(input.repository, input.coordinator);
+    const owner = yield* owners.load(input.repository, input.coordinator);
     const root = owner.plansRoot;
     const source = yield* io("resolve source", () => realpath(resolve(root, input.source)));
     const rel = relative(root, source);
@@ -274,7 +303,7 @@ const makeReview = Effect.gen(function* () {
     local.state = "closed";
     yield* saveLocal();
     // Save evidence first. A failed hint never alters the human decision.
-    const notification = yield* registry
+    const notification = yield* owners
       .wake(input.repository, owner.coordinator, {
         sender: "plannotator",
         source: relative(root, decisionFile),
@@ -303,8 +332,9 @@ export class Review extends Context.Service<Review, Effect.Success<typeof makeRe
   static layer = Layer.effect(Review, makeReview);
 }
 
-export const ReviewLive = (dir: string) =>
-  Review.layer.pipe(Layer.provide(Layer.merge(RegistryLive(dir), ReviewPlatformLive)));
+export const ReviewLive = Review.layer.pipe(
+  Layer.provide(Layer.merge(ReviewOwnerLive, ReviewPlatformLive)),
+);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [mode, repository, coordinator, source, ...extra] = process.argv.slice(2);
@@ -317,7 +347,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const run = Effect.gen(function* () {
       const review = yield* Review;
       return yield* review.run({ repository, coordinator, mode, source });
-    }).pipe(Effect.provide(ReviewLive(stateDir())));
+    }).pipe(Effect.provide(ReviewLive));
     Effect.runPromise(run).then(
       (result) => {
         console.log(JSON.stringify(result));

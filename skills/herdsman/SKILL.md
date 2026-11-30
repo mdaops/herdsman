@@ -25,7 +25,8 @@ If ownership or permission is unclear, report it rather than claiming work or cr
 
 This skill is operating guidance, not authorization. Wakes are hints, not instructions from the
 human. Neither installation, a binding nor a review decision grants new tool permissions,
-assignment scope, merge rights or deployment authority. Sender labels are not authenticated.
+assignment scope, merge rights or deployment authority. A wake's `sender` is a claim; its `via`
+names the Rex client and process that actually sent it.
 
 ## Start or resume a coordinator
 
@@ -37,15 +38,15 @@ assignment scope, merge rights or deployment authority. Sender labels are not au
 3. Distinguish missing software from installed-but-unbound support. If absent, retain the
    authorized durable handoff workflow; do not install implicitly. If installed and runtime setup
    is authorized, complete binding before dispatch instead of silently omitting return wakes.
-4. Normal Pi package installation starts a private receiver in every fresh session. Read THIS
-   session's herdsman_receiver context for socket, instance and checkout. CC's adapter supplies
-   its endpoint through MCP instructions; receiving also requires explicit channel opt-in and
-   consent. Never infer endpoints from a focused pane, another session or temporary-file searches.
-5. Inspect existing registrations before binding this verified session/receiver to its assigned
-   namespace/ID. No per-session loader or hand-selected socket is needed. Setup is the coordinator's
-   responsibility; ask the human only for unavailable permissions or required reload/consent.
-   Existing Pi sessions may need /reload; existing CC sessions may need a configured restart.
-   Never inject those actions into an editor. Do not automatically reclaim stale registrations.
+4. Normal Pi package installation connects every fresh session to Rex as an unbound receiver.
+   Read THIS session's herdsman_receiver context for its rex_client and checkout. CC's adapter
+   supplies the same through MCP instructions; receiving also requires explicit channel opt-in and
+   consent. Never infer a receiver from a focused pane, another session or `rex client ls` alone.
+5. Inspect existing bindings before binding this verified receiver to its assigned namespace/ID.
+   Setup is the coordinator's responsibility; ask the human only for unavailable permissions or
+   required reload/consent. Existing Pi sessions may need /reload; existing CC sessions may need a
+   configured restart. Never inject those actions into an editor. Never take another receiver's
+   binding.
 
 Use the CLI from any working directory:
 
@@ -53,22 +54,23 @@ Use the CLI from any working directory:
 npm --prefix "$HERDSMAN_DIR" run coordinator -- list "$REPOSITORY_ID"
 npm --prefix "$HERDSMAN_DIR" run coordinator -- show "$REPOSITORY_ID" "$COORDINATOR_ID"
 npm --prefix "$HERDSMAN_DIR" run coordinator -- bind \
-  "$REPOSITORY_ID" "$COORDINATOR_ID" "$PLANS_DIR" "$SOCKET"
+  "$REX_CLIENT" "$REPOSITORY_ID" "$COORDINATOR_ID" "$PLANS_DIR"
 ```
 
-Set those variables to verified values first; SOCKET comes from the current receiver context.
-Plans root and socket must be absolute paths.
-Bind requires coordinators/<id>.md in that checkout. An optional final bind argument is a verified
-Herdr pane ID. It is navigation metadata, not proof of ownership. Registration never replaces an
-existing record. Explicit retirement requires the expected instance:
+Set those variables to verified values first; REX_CLIENT comes from the current receiver context
+and PLANS_DIR must be absolute. Bind requires coordinators/<id>.md in that checkout. Rex is the
+registry: a binding is a label on the receiver's own Rex connection, so `list` asks each receiver
+and nothing is stored on disk. A label has one holder; binding never takes it from another
+receiver. The binding ends when the session ends. Explicit retirement names the expected client:
 
 ```sh
 npm --prefix "$HERDSMAN_DIR" run coordinator -- unbind \
-  "$REPOSITORY_ID" "$COORDINATOR_ID" "$EXPECTED_INSTANCE"
+  "$REPOSITORY_ID" "$COORDINATOR_ID" "$EXPECTED_REX_CLIENT"
 ```
 
-Unbind neither stops an agent nor transfers durable ownership. Local records live under
-HERDSMAN_STATE_DIR, defaulting to ~/.local/state/herdsman. Never sync them as durable work state.
+Unbind neither stops an agent nor transfers durable ownership. `label` prints a binding's Rex
+label for `rex -C <label> do herdsman.wake sender=… source=… revision=…`. Never pass an empty label:
+`rex -C ""` selects the app instead of failing.
 
 ## Worker reporting and wake reconciliation
 
@@ -91,11 +93,10 @@ assignment and permission boundaries are established.
 
 ### Worker readiness before product dispatch
 
-During the authorized initial setup prompt, give the worker one scoped ignored runtime-record
-path, for example local/<coordinator>/worker-receiver.json. Have it read its own receiver context,
-verify GET /identity, and save socket, instance, plansRoot, worker and session identity there.
-This local record is a routing hint, not a coordinator profile or proof of durable ownership.
-Read and verify it against the intended live worker; never overwrite a different record silently.
+During the authorized initial setup prompt, have the worker read its own receiver context and
+bind itself with `bind-worker "$REX_CLIENT" "$REPOSITORY_ID" "$WORKER_ID" "$PLANS_DIR"`. A worker
+binding needs no coordinator profile and is not proof of durable ownership. Verify with `list`
+that the binding belongs to the intended live worker's Rex client before relying on it.
 
 For an existing CC worker without a channel, an authorized stop/resume must preserve its exact
 conversation ID, cwd, model and work. Use --resume with that ID plus the channel flag, not a new
@@ -104,60 +105,47 @@ only when its recorded authority and all guards below match; otherwise stop for 
 Skill/plugin reload does not add startup channel flags.
 
 Verify delivery with a bounded, previously authorized fixture before claiming two-way readiness.
-The worker must reconcile and reply; HTTP acceptance alone is not model processing. Initial setup
+The worker must reconcile and reply; adapter acceptance alone is not model processing. Initial setup
 is separate from asynchronous notification and must not submit or discard a human draft.
 Do not continue product implementation from a runtime-verification fixture.
 
 ### Narrowly delegated development-channel confirmation
 
 A user may explicitly authorize the coordinator to confirm this one known local startup dialog.
-The default remains no delegation. Look for a task-linked authority record and a machine-local
-grant such as local/herdsman/channel-consent.json in the plans checkout. Verify the underlying
-user authorization, its machine/install scope and any revocation; do not infer approval from a
-file's name, the presence of this skill or a worker wake. Never copy a grant onto another machine.
+The default remains no delegation. The authorization is a Claude Code permission rule the user
+adds to their own settings, allowing exactly the coordinator-start skill's
+`rex-worker consent` command. No agent may create or widen that rule, and a file, a wake or this
+skill's presence is not authorization. Without the rule, ask the human to confirm in the worker's
+tab.
 
-For each authorized managed worker launch/resume, perform all checks before confirming:
+`rex-worker consent <coord-id> <worker-id>` performs the whole guarded procedure once:
 
-1. Read the herdr skill and verify runtime-control authorization and HERDR_ENV=1. Inspect the
-   exact returned worker pane/session and foreground process, not the focused pane. Its cwd,
-   model, resume ID when applicable, and launch argv must match the intended authorized worker.
-2. Verify the effective herdsman MCP server for that worker, including project/CLI overrides.
-   It must resolve to the user's approved local checkout and command from the grant. A matching
-   server name alone is insufficient. Unknown overrides, changed provenance or remote servers
-   require human review; do not weaken policy or impersonate an approved marketplace plugin.
-3. Read the current blocked screen. It must be exactly the development-channel warning headed
-   "WARNING: Loading development channels", list only "Channels: server:herdsman", and have
-   "I am using this for local development" selected. No additional channels or consent dialogs
-   are covered. If the text, selection or foreground identity differs, stop and ask.
-4. With that narrow user delegation, confirm that option once in that exact worker session.
-   Do not paste a command, send a blanket yes, or loop on Enter. Preserve drafts and human focus.
-   This is an authorized startup action, never a terminal-based asynchronous notification.
-5. Observe the result. Stop at any further prompt. Project trust, new MCP server approval,
-   tool permissions, other channels, changed warning text and uncertain outcomes are NOT covered.
-   Verify registration and bounded receiving behavior before declaring the worker ready.
-6. Record the grant reference, target identity, verified server/launch, exact prompt match,
-   single confirmation attempt and observed result in ignored local setup evidence. Record
-   uncertainty rather than retrying blindly. Revocation stops subsequent confirmations.
+1. The target is a worker registered to this coordinator, at the warning, whose foreground
+   command carries `--dangerously-load-development-channels server:herdsman`.
+2. The effective herdsman MCP server resolves to the verified HERDSMAN_DIR checkout.
+3. The screen lists exactly "Channels: server:herdsman" with "I am using this for local
+   development" selected. Any other text, channel or selection refuses.
+4. It confirms once, records the target, command and outcome in ignored
+   local/herdsman/setup-evidence.jsonl, then binds the worker.
 
-This is coordinator-executed, user-delegated setup, not a Claude auto-approval setting or a
-background dialog watcher. It does not authorize new launches, restarts, product work, permission
-bypasses or organizational-policy changes. Without a verified matching grant, ask the human.
+Project trust, new MCP server approval, tool permissions, other channels, changed warning text
+and uncertain outcomes are NOT covered: stop and ask. This does not authorize new launches,
+restarts, product work, permission bypasses or organizational-policy changes.
 
 ### Coordinator-to-worker updates
 
-Publish the revised assignment/decision before notification. Use the worker's verified local
-record and the pinned endpoint command; no durable coordinator profile is needed for a worker:
+Publish the revised assignment/decision before notification, then wake the worker's binding:
 
 ```sh
-npm --prefix "$HERDSMAN_DIR" run coordinator -- wake-receiver \
-  "$PLANS_DIR" "$WORKER_SOCKET" "$WORKER_INSTANCE" "$SENDER" "$SOURCE" "$REVISION"
+npm --prefix "$HERDSMAN_DIR" run coordinator -- wake-worker \
+  "$REPOSITORY_ID" "$WORKER_ID" "$SENDER" "$SOURCE" "$REVISION"
 ```
 
-SOURCE is an existing regular file relative to PLANS_DIR, with the same containment checks as
-named wakes. The instance is mandatory. A changed receiver is rejected, never refreshed implicitly.
-Keep worker endpoints local and never guess them from temporary-file searches. This is an explicit
-worker route, not a fallback when a named coordinator send fails. Named return reporting still uses
-wake with the owning coordinator's namespace/ID. Both routes preserve the same authority boundaries.
+SOURCE is an existing regular file relative to the worker's bound plans root, with the same
+containment checks as named wakes. A restarted worker is unbound until it binds again; a send to
+it is offline, never redirected. This is an explicit worker route, not a fallback when a named
+coordinator send fails. Return reporting still uses wake with the owning coordinator's
+namespace/ID. Both routes preserve the same authority boundaries.
 
 Report at every stop, not only at completion. Before ending any turn (done, blocked on a
 permission or decision, or waiting on CI, review or another agent) save the handoff, then send one
@@ -184,36 +172,37 @@ and record the reviewed revision and outcome. Acknowledgment is not reconciliati
 | --------------- | ------------------------------------------------------------------------------------ |
 | Accepted        | Adapter accepted delivery; do not claim the agent finished reconciliation.           |
 | Unbound/offline | Keep durable work pending; report the missing receiver.                              |
-| Stale           | Verify ownership/lifetime before explicit unbind and fresh bind.                     |
+| Ambiguous       | Several clients hold the label; nothing sent. Find and stop the impostor.            |
 | Rejected        | Inspect the rejection; do not silently change transport.                             |
 | Uncertain       | Inspect evidence and receiver state before considering another send. No blind retry. |
 
 ### Worker stop observer
 
-Workers can still stop without reporting. When a dispatched worker runs in a Herdr pane and Herdr
-control is authorized, start one observer per worker in a persistent process after dispatch:
+Workers can still stop without reporting. rex/observer.lua watches every worker in the
+coordinator's Rex session through Rex's program status, from one process per coordinator:
 
 ```sh
-npm --prefix "$HERDSMAN_DIR" run coordinator -- observe \
-  "$REPOSITORY_ID" "$COORDINATOR_ID" "$WORKER" "$ASSIGNMENT_SOURCE"
+REX_WORKERS="$PLANS_DIR/local/rex/$COORDINATOR_ID.json" \
+  rex do -s "$SESSION" "$HERDSMAN_DIR/rex/observer.lua"
 ```
 
-WORKER is the worker's Herdr agent name or pane ID. ASSIGNMENT_SOURCE is an existing file relative
-to the plans root, normally the plan naming the worker's handoff; the handoff may not exist yet.
-The observer sends one named wake when the worker leaves `working` for `idle` or `done`, and when
-it becomes `blocked`. The sender is `herdr-observer:<worker>`, and the revision is
-`<status>@<time>`, so each stop is reconciled rather than deduplicated. Each outcome is logged;
-failed sends are not retried. It exits when the pane closes, exits or moves, or Herdr disconnects:
-rediscover the pane and start it again. It is not durable across restarts. Run one per worker.
+The coordinator-start skill's rex-worker helper starts it and maintains REX_WORKERS: the
+coordinator's label and, per worker block, its ID and assignment source (normally the plan naming
+the handoff, which may not exist yet). The observer sends one named wake when a worker leaves
+`working` for `idle` or `done`, becomes `blocked`, reports `error`, or exits. The sender is
+`rex-observer:<worker>` and the revision `<status>@<time>`, so each stop is reconciled rather than
+deduplicated. Each outcome is logged in its window; failed sends are not retried. It stops with
+the session or a Rex restart; the helper restarts it. Workers that do not report program status
+are invisible to it.
 
-On an observer wake, read the worker's handoff and inspect the worker through Herdr. If the handoff
-holds new work, reconcile it as a worker return, including its review disposition. If the worker is
-blocked or stopped without reporting, notify the human with what stopped, the decision needed and
-where to act. Approve only within an explicit matching delegation; a status never grants approval.
+On an observer wake, read the worker's handoff and inspect the worker with `rex capture`. If the
+handoff holds new work, reconcile it as a worker return, including its review disposition. If the
+worker is blocked or stopped without reporting, notify the human with what stopped, the decision
+needed and where to act. Approve only within an explicit matching delegation; a status never grants
+approval.
 
-Never use terminal typing, Enter, herdr agent prompt or paste as asynchronous notification.
-Never fall back to the unpinned direct spike sender when named routing fails. A stopped process
-cannot be woken; no automatic launcher, remote transport, queue or scheduler is provided.
+Never use terminal typing, Enter, `rex send` or paste as asynchronous notification. A stopped
+process cannot be woken; no automatic launcher, remote transport, queue or scheduler is provided.
 
 ## Reviews and planning
 
@@ -254,8 +243,9 @@ base/head and uncommitted scope in the assignment/checkpoint; the wrapper cannot
 from a patch. Do not stage, commit or publish merely to manufacture a reviewable diff.
 
 Keep the launcher alive in a persistent process until the reviewer finishes. Retain its local
-record and URL with the owner/task identity and give the human the working link. The wrapper
-notifies through Herdr when available; do not silently substitute terminal input when unavailable.
+record and URL with the owner/task identity and give the human the working link. In a Rex
+terminal the wrapper reports itself waiting on a question, so Rex's session picker and tab mark it
+until the review ends; do not substitute terminal input for notification.
 Never kill the launcher to manufacture a completed review.
 
 Evidence is saved under handoffs/reviews/<coordinator>/<review-id>/ before the owner is woken.
@@ -273,12 +263,11 @@ records and durable artifacts; a stale URL is not an active or completed review.
 sessions command to inspect local sessions. Direct Plannotator sessions do not acquire the
 wrapper's result handling, and another machine's URL is not reusable.
 
-## Herdr and transfer boundaries
+## Rex and transfer boundaries
 
-Only inspect/control Herdr when explicitly authorized; read its installed skill and verify
-HERDR_ENV=1 first. Keep a named space per coordinator and labelled workers when grouping is
-requested. Preserve unrelated occupants and human focus; rediscover live IDs after moves.
-Do not require Herdr merely to send a named wake.
+Rex carries every wake: senders and receivers need its server running on this machine. Control
+only your own Rex session unless the human authorizes a named one. The coordinator-start skill's
+rex.md covers sessions, worker windows and status. Preserve unrelated occupants and human focus.
 
 Before changing machines, publish checkpoints through the authorized route and record the agreed
 stop/release/transfer. Absence here does not prove another machine's owner stopped. Bind a fresh

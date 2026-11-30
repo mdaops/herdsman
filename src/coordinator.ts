@@ -1,147 +1,115 @@
+import { readFile } from "node:fs/promises";
 import { Effect, Match } from "effect";
-import { agentGet, follow, herdrSocket, type Lost } from "./observe.ts";
-import {
-  type Binding,
-  type RegistryError,
-  type Status,
-  Registry,
-  RegistryLive,
-  stateDir,
-} from "./registry.ts";
+import type { Role } from "./binding.ts";
+import type { RexUnavailable } from "./rex.ts";
+import * as route from "./route.ts";
 
 const usage = `Usage: npm run coordinator -- <command>
-  bind <repository-id> <coordinator-id> <absolute-plans-root> <absolute-socket> [herdr-pane]
+  bind <rex-client> <repository-id> <coordinator-id> <absolute-plans-root>
+  bind-worker <rex-client> <repository-id> <worker-id> <absolute-plans-root>
   list [repository-id]
   show <repository-id> <coordinator-id>
+  label <repository-id> <coordinator-id>
   wake <repository-id> <coordinator-id> <sender> <repo-relative-source> <revision>
-  unbind <repository-id> <coordinator-id> <expected-instance>
-  wake-receiver <absolute-plans-root> <absolute-socket> <expected-instance> <sender> <repo-relative-source> <revision>
-  observe <repository-id> <coordinator-id> <herdr-worker> <repo-relative-source>
+  wake-worker <repository-id> <worker-id> <sender> <repo-relative-source> <revision>
+  unbind <repository-id> <coordinator-id> <expected-rex-client>
+  unbind-worker <repository-id> <worker-id> <expected-rex-client>
 `;
 
-const status = Match.type<Status>().pipe(
+const describe = Match.type<route.RouteError | RexUnavailable>().pipe(
   Match.tagsExhaustive({
-    Live: () => "live",
-    Stale: () => "stale",
-    Offline: () => "offline",
-    Unreachable: (s) => `unreachable (${s.reason})`,
-  }),
-);
-const name = (record: Binding) => `${record.repository} ${record.coordinator}`;
-
-const describe = Match.type<RegistryError | Lost>().pipe(
-  Match.tagsExhaustive({
-    Invalid: (error) => error.message,
-    Unbound: (error) => `No binding for ${error.repository} ${error.coordinator}`,
-    AlreadyBound: (error) =>
-      `${name(error.record)} is already bound to instance ${error.record.instance} ` +
-      `at ${error.record.socket}; unbind that exact instance first`,
-    InstanceMismatch: (error) =>
-      `${name(error.record)} is bound to instance ${error.record.instance}; nothing removed`,
-    Displaced: (error) =>
-      `A concurrent bind replaced the record; the non-matching record was left at ${error.path}`,
     Offline: (error) =>
-      `Coordinator offline: nothing listening at ${error.socket} (no request delivered)`,
-    Stale: (error) =>
-      `Binding is stale: receiver at ${error.socket} is no longer instance ${error.instance}; not delivered. ` +
-      `Unbind and bind again after verifying the coordinator`,
-    Rejected: (error) => `Receiver rejected the request (HTTP ${error.status}): ${error.message}`,
+      `No receiver holds ${error.label}: unbound or offline (no request delivered)`,
+    Ambiguous: (error) =>
+      `${error.label} is held by several clients (${error.clients.join(", ")}); nothing delivered`,
+    Rejected: (error) => `Receiver refused (${error.code}): ${error.message}`,
     Uncertain: (error) =>
-      `Delivery outcome uncertain: ${error.cause}. Reconcile before resending; do not retry blindly`,
-    Lost: (error) => error.message,
+      `Delivery outcome uncertain: ${error.message}. Reconcile before resending; do not retry blindly`,
+    RexUnavailable: (error) => `Rex is not reachable at ${error.endpoint}: ${error.message}`,
   }),
 );
+
+const bound = (d: route.Description) =>
+  d.binding
+    ? `Bound ${d.binding.repository} ${d.binding.role} ${d.binding.id} to ${d.client_id} as ${d.binding.label}\n`
+    : `${d.client_id} is not bound\n`;
 
 const [command, ...args] = process.argv.slice(2);
+const role = (name: string): Role => (name.endsWith("-worker") ? "worker" : "coordinator");
 const arity: Record<string, [number, number]> = {
-  bind: [4, 5],
+  bind: [4, 4],
+  "bind-worker": [4, 4],
   list: [0, 1],
   show: [2, 2],
+  label: [2, 2],
   wake: [5, 5],
+  "wake-worker": [5, 5],
   unbind: [3, 3],
-  "wake-receiver": [6, 6],
-  observe: [4, 4],
+  "unbind-worker": [3, 3],
 };
+
 const run = Effect.gen(function* () {
-  const registry = yield* Registry;
-  // Dispatch the validated CLI command; registry methods own domain behavior.
   switch (command) {
-    case "bind": {
-      const [repository, coordinator, plansRoot, socket, pane] = args;
-      const record = yield* registry.bind({ repository, coordinator, plansRoot, socket, pane });
-      return `Bound ${name(record)} to instance ${record.instance}\n`;
+    case "bind":
+    case "bind-worker": {
+      const [client, repository, id, plansRoot] = args;
+      return bound(yield* route.bind(client, repository, role(command), id, plansRoot));
     }
     case "list": {
-      const lines = ["repository\tcoordinator\tstatus\tpane\tprofile"];
-      for (const entry of yield* registry.list(args[0])) {
-        lines.push(
-          entry._tag === "Corrupt"
-            ? `invalid record ${entry.path}`
-            : [
-                entry.record.repository,
-                entry.record.coordinator,
-                status(entry.status),
-                entry.record.pane ?? "-",
-                entry.record.profile,
-              ].join("\t"),
-        );
+      const lines = ["repository\trole\tid\trex client\tharness\tprofile"];
+      for (const entry of yield* route.list(args[0])) {
+        if (entry._tag === "Unreachable") {
+          lines.push(`${entry.label}\t-\t-\t${entry.clientId}\tunreachable (${entry.reason})\t-`);
+          continue;
+        }
+        const { binding, client_id, harness } = entry.description;
+        if (binding) {
+          lines.push(
+            [
+              binding.repository,
+              binding.role,
+              binding.id,
+              client_id,
+              harness,
+              binding.profile ?? "-",
+            ].join("\t"),
+          );
+        }
       }
       return lines.join("\n") + "\n";
     }
     case "show": {
-      const { record, status: s, profile } = yield* registry.show(args[0], args[1]);
+      const d = yield* route.describe(args[0], "coordinator", args[1]);
+      const b = d.binding;
+      if (!b?.profile) {
+        return bound(d);
+      }
+      const profile = yield* Effect.promise(() => readFile(b.profile!, "utf8"));
       return [
-        `repository: ${record.repository}`,
-        `coordinator: ${record.coordinator}`,
-        `status: ${status(s)}`,
-        `instance: ${record.instance}`,
-        `socket: ${record.socket}`,
-        `pane: ${record.pane ?? "-"}`,
-        `plans root: ${record.plansRoot}`,
-        `profile: ${record.profile}`,
-        `bound at: ${record.boundAt}`,
+        `repository: ${b.repository}`,
+        `coordinator: ${b.id}`,
+        `rex client: ${d.client_id} (${d.harness})`,
+        `label: ${b.label}`,
+        `plans root: ${b.plansRoot}`,
+        `profile: ${b.profile}`,
+        `bound at: ${b.boundAt}`,
         "",
         profile,
       ].join("\n");
     }
-    case "wake": {
-      const [repository, coordinator, sender, source, revision] = args;
-      return yield* registry.wake(repository, coordinator, { sender, source, revision });
+    case "label":
+      return (yield* route.label(args[0], "coordinator", args[1])) + "\n";
+    case "wake":
+    case "wake-worker": {
+      const [repository, id, sender, source, revision] = args;
+      const result = yield* route.wake(repository, role(command), id, { sender, source, revision });
+      return `${(result as { message?: string })?.message ?? "accepted"}\n`;
     }
-    case "wake-receiver": {
-      const [plansRoot, socket, instance, sender, source, revision] = args;
-      return yield* registry.wakeReceiver(
-        { plansRoot, socket, instance },
-        { sender, source, revision },
-      );
-    }
-    case "observe": {
-      // Long-running: one wake per worker stop, each outcome logged, no resends.
-      const [repository, coordinator, target, source] = args;
-      yield* registry.load(repository, coordinator);
-      const socket = herdrSocket();
-      const worker = yield* agentGet(socket, target);
-      const label = worker.name ?? worker.pane_id;
-      const log = (line: string) => process.stdout.write(`${new Date().toISOString()} ${line}\n`);
-      log(
-        `observing ${label} (${worker.pane_id}, ${worker.agent_status}) for ${name({ repository, coordinator } as Binding)}`,
-      );
-      return yield* follow(socket, worker, async (stop) => {
-        const revision = `${stop.to}@${stop.at.toISOString()}`;
-        const outcome = await Effect.runPromise(
-          registry
-            .wake(repository, coordinator, { sender: `herdr-observer:${label}`, source, revision })
-            .pipe(
-              Effect.map((result) => result.trim()),
-              Effect.catch((error) => Effect.succeed(`not woken: ${describe(error)}`)),
-            ),
-        );
-        log(`${label} ${stop.from} -> ${stop.to}: ${outcome}`);
-      });
-    }
-    case "unbind": {
-      const record = yield* registry.unbind(args[0], args[1], args[2]);
-      return `Unbound ${name(record)} instance ${record.instance}\n`;
+    case "unbind":
+    case "unbind-worker": {
+      const [repository, id, expected] = args;
+      yield* route.unbind(repository, role(command), id, expected);
+      return `Unbound ${repository} ${role(command)} ${id} from ${expected}\n`;
     }
   }
   return "";
@@ -153,10 +121,7 @@ if (!bounds || args.length < bounds[0] || args.length > bounds[1]) {
   process.exitCode = 2;
 } else {
   Effect.runPromise(
-    run.pipe(
-      Effect.provide(RegistryLive(stateDir())),
-      Effect.catch((error) => Effect.fail(new Error(describe(error)))),
-    ),
+    run.pipe(Effect.catch((error) => Effect.fail(new Error(describe(error))))),
   ).then(
     (output) => process.stdout.write(output),
     (error) => {
