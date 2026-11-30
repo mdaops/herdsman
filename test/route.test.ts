@@ -244,7 +244,15 @@ test("list and describe read bindings from the receivers themselves", async () =
     const one = await Effect.runPromise(route.list("org/one"));
     assert.equal(one.length, 1);
 
+    const before = await Effect.runPromise(route.describe("org/one", "coordinator", "alpha"));
+    assert.equal((before as { wakes?: object }).wakes?.["worker-a" as never], undefined);
+    await Effect.runPromise(route.wake("org/one", "coordinator", "alpha", wake));
     const d = await Effect.runPromise(route.describe("org/one", "coordinator", "alpha"));
+    const at = (d as { wakes?: Record<string, number> }).wakes?.["worker-a"];
+    assert.ok(
+      at && Math.abs(at - Date.now() / 1000) < 5,
+      "describe reports when each sender last woke it",
+    );
     assert.equal(d.client_id, a.clientId);
     assert.equal(d.binding?.profile, join(root, "coordinators", "alpha.md"));
   } finally {

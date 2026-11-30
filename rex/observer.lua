@@ -4,14 +4,13 @@
 --
 -- REX_WORKERS names the registry the coordinator's rex-worker helper maintains:
 --   { "label": "<coordinator receiver label>",
---     "workers": { "<block-id>": { "id": "worker-a", "source": "plans/<plan>.md",
---                                  "handoff": "handoffs/<plan>--worker-a.md" } } }
+--     "workers": { "<block-id>": { "id": "worker-a", "source": "plans/<plan>.md" } } }
 -- It is re-read on every event, so new workers need no restart.
 --
 -- Sends one wake per worker stop through Rex, using Herdsman's rule: newly blocked,
 -- or leaving working for idle/done. Rex's error state and the agent exiting are stops
--- too. A worker that wrote its handoff during that stretch of work has reported itself, so its
--- idle/done stop is logged without a wake. Each outcome is logged; failed sends are not retried.
+-- too. A worker whose own wake reached the coordinator during that stretch of work has reported
+-- itself, so its idle/done stop is logged without a wake. Each outcome is logged; failed sends are not retried.
 
 local TERMINAL = "com.superlogical.terminal"
 local path = assert(os.getenv("REX_WORKERS"), "set REX_WORKERS to the registry's absolute path")
@@ -84,24 +83,14 @@ end
 
 local last = {}
 local started = {} -- when each worker last began working, in epoch seconds
-local root = path:match("^(.*)/local/rex/[^/]+$")
 
--- Epoch seconds the handoff was last written in any worktree of the plans repository (a
--- coordinator may publish through a separate worktree), or nil.
-local function written(worker)
-  if not worker.handoff or not root then return nil end
-  local roots = { root }
-  local list = rex.exec({ "git", "-C", root, "worktree", "list", "--porcelain" })
-  for dir in ((list and list.ok and list.stdout) or ""):gmatch("worktree ([^\n]+)") do
-    if dir ~= root then roots[#roots + 1] = dir end
-  end
-  local latest
-  for _, dir in ipairs(roots) do
-    local r = rex.exec({ "date", "-r", dir .. "/" .. worker.handoff, "+%s" })
-    local at = r and r.ok and tonumber(r.stdout)
-    if at and (not latest or at > latest) then latest = at end
-  end
-  return latest
+-- Epoch seconds the coordinator last received a wake from this worker, or nil when unknown.
+local function reported(reg, worker)
+  local client = receiver(reg.label)
+  if not client then return nil end
+  local r = rex.call("client.perform", { client_id = client, action = "herdsman.describe" })
+  local wakes = r and r.result and r.result.wakes
+  return wakes and tonumber(wakes[worker.id])
 end
 
 rex.on("terminal.program_status_changed", function(ctx, ev)
@@ -113,7 +102,7 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   last[ctx.block_id] = next
   if next == "working" and prev ~= "working" then started[ctx.block_id] = os.time() end
   if not stopped(prev, next) then return end
-  local at = written(worker)
+  local at = reported(reg, worker)
   if (next == "idle" or next == "done") and at and at >= (started[ctx.block_id] or 0) then
     log(worker.id .. " (" .. ctx.block_id .. ") " .. next .. ": reported itself, no wake")
     return

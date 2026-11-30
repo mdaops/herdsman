@@ -42,8 +42,11 @@ export const serve = Effect.fn("Receiver.serve")(function* (
 ) {
   let rex: RexConnection | undefined;
   let binding: Binding | undefined;
+  // When each sender's last wake was delivered, in epoch seconds. The stop observer asks for
+  // this so it wakes the coordinator only for workers that stopped without reporting.
+  const wakes: Record<string, number> = {};
 
-  const describe = () => ({ client_id: rex?.clientId, harness, binding: binding ?? null });
+  const describe = () => ({ client_id: rex?.clientId, harness, binding: binding ?? null, wakes });
 
   const bind = Effect.fn("Receiver.bind")(function* (self: RexConnection, args: Perform["args"]) {
     const coordinator = typeof args.coordinator === "string" ? args.coordinator : undefined;
@@ -110,6 +113,7 @@ export const serve = Effect.fn("Receiver.serve")(function* (
         error: { code: "internal", message: "Adapter delivery failed; outcome may be uncertain" },
       } satisfies Reply;
     }
+    wakes[decoded.success.sender] = Math.floor(Date.now() / 1000);
     return { result: { status: "accepted", message: "accepted by adapter; not yet reconciled" } };
   });
 
